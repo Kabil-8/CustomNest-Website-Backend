@@ -3,8 +3,41 @@ import Product from '../models/Product.js';
 import Category from '../models/Category.js';
 import { AppError } from '../middleware/errorHandler.js';
 
+// ── In-memory TTL cache for public product & category reads ──────────────────
+const CACHE_TTL_MS = 120_000; // 2 minutes
+const responseCache = new Map();
+
+function getCached(key) {
+  const entry = responseCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    responseCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function setCached(key, data) {
+  if (responseCache.size > 200) {
+    const firstKey = responseCache.keys().next().value;
+    if (firstKey !== undefined) responseCache.delete(firstKey);
+  }
+  responseCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+export function invalidateProductCache() {
+  responseCache.clear();
+}
+
 export async function listProducts(req, res, next) {
   try {
+    const cacheKey = `list:${req.originalUrl}`;
+    const cached = getCached(cacheKey);
+    if (cached) {
+      res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      return res.json(cached);
+    }
+
     const {
       q,
       category,
@@ -103,9 +136,7 @@ export async function listProducts(req, res, next) {
     const pageNum = Math.max(1, Number(page));
     const limitNum = Math.min(500, Math.max(1, Number(limit)));
 
-    const total = await Product.countDocuments(filter);
-
-    let items;
+    let itemsQuery;
     if (!sort || sort === 'featured') {
       // Use aggregation with sortRank so 1..10 come FIRST in order, then featured: -1, createdAt: -1
       const pipeline = [
@@ -148,7 +179,7 @@ export async function listProducts(req, res, next) {
         }
       ];
 
-      items = await Product.aggregate(pipeline);
+      itemsQuery = Product.aggregate(pipeline);
     } else {
       const sortMap = {
         newest: { isNew: -1, createdAt: -1 },
@@ -158,15 +189,24 @@ export async function listProducts(req, res, next) {
         rating: { rating: -1 },
       };
 
-      items = await Product.find(filter)
+      itemsQuery = Product.find(filter)
         .populate('category', 'name slug collection')
         .populate('availableColors', 'name hexCode isActive')
         .sort(sortMap[sort] || { createdAt: -1 })
         .skip((pageNum - 1) * limitNum)
-        .limit(limitNum);
+        .limit(limitNum)
+        .lean();
     }
 
-    res.json({ items, total, page: pageNum, totalPages: Math.ceil(total / limitNum) });
+    const [total, items] = await Promise.all([
+      Product.countDocuments(filter),
+      itemsQuery,
+    ]);
+
+    const payload = { items, total, page: pageNum, totalPages: Math.ceil(total / limitNum) };
+    setCached(cacheKey, payload);
+    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    res.json(payload);
   } catch (err) {
     next(err);
   }
@@ -175,15 +215,26 @@ export async function listProducts(req, res, next) {
 export async function getProductBySlug(req, res, next) {
   try {
     const param = req.params.slug;
+    const cacheKey = `slug:${param}`;
+    const cached = getCached(cacheKey);
+    if (cached) {
+      res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      return res.json(cached);
+    }
+
     const isMongoId = mongoose.Types.ObjectId.isValid(param);
     const product = await Product.findOne({
       $or: [{ slug: param }, ...(isMongoId ? [{ _id: param }] : [])],
     })
       .populate('category', 'name slug collection')
-      .populate('availableColors', 'name hexCode isActive');
+      .populate('availableColors', 'name hexCode isActive')
+      .lean();
 
     if (!product) throw new AppError('Product not found.', 404, 'PRODUCT_NOT_FOUND');
-    res.json({ product });
+    const payload = { product };
+    setCached(cacheKey, payload);
+    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    res.json(payload);
   } catch (err) {
     next(err);
   }
@@ -233,6 +284,7 @@ export async function createProduct(req, res, next) {
       data.shippingCharge = 0;
     }
     const created = await Product.create(data);
+    invalidateProductCache();
     const product = await Product.findById(created._id)
       .populate('category', 'name slug collection')
       .populate('availableColors', 'name hexCode isActive');
@@ -265,6 +317,7 @@ export async function updateProduct(req, res, next) {
       .populate('availableColors', 'name hexCode isActive');
 
     if (!product) throw new AppError('Product not found.', 404);
+    invalidateProductCache();
     res.json({ product });
   } catch (err) {
     next(err);
@@ -275,6 +328,7 @@ export async function deleteProduct(req, res, next) {
   try {
     const product = await Product.findByIdAndDelete(req.params.id);
     if (!product) throw new AppError('Product not found.', 404);
+    invalidateProductCache();
     res.status(204).send();
   } catch (err) {
     next(err);
@@ -283,15 +337,20 @@ export async function deleteProduct(req, res, next) {
 
 export async function listCategories(_req, res, next) {
   try {
-    const rawCategories = await Category.find().sort({ name: 1 });
-    const productCounts = await Product.aggregate([
-      { $group: { _id: '$category', count: { $sum: 1 } } },
+    const cached = getCached('categories');
+    if (cached) {
+      res.set('Cache-Control', 'public, max-age=120, stale-while-revalidate=600');
+      return res.json(cached);
+    }
+
+    const [rawCategories, productCounts] = await Promise.all([
+      Category.find().sort({ name: 1 }).lean(),
+      Product.aggregate([{ $group: { _id: '$category', count: { $sum: 1 } } }]),
     ]);
     const countMap = new Map();
     productCounts.forEach((p) => countMap.set(String(p._id), p.count));
 
-    const categories = rawCategories.map((c) => {
-      const obj = c.toObject();
+    const categories = rawCategories.map((obj) => {
       if (obj.slug === 'kids-toys-jumbo' || /jumbo kids/i.test(obj.name)) {
         obj.name = 'Kids Special';
         obj.slug = 'kids-special';
@@ -303,7 +362,10 @@ export async function listCategories(_req, res, next) {
       obj.productCount = countMap.get(String(obj._id)) || 0;
       return obj;
     });
-    res.json({ categories });
+    const payload = { categories };
+    setCached('categories', payload);
+    res.set('Cache-Control', 'public, max-age=120, stale-while-revalidate=600');
+    res.json(payload);
   } catch (err) {
     next(err);
   }
@@ -325,6 +387,7 @@ export async function createCategory(req, res, next) {
       image: image?.trim() || '/images/categories/jumbo-flower-bouquets.jpg',
     });
 
+    invalidateProductCache();
     res.status(201).json({ category });
   } catch (err) {
     next(err);
@@ -352,6 +415,7 @@ export async function updateCategory(req, res, next) {
     if (image !== undefined) category.image = image.trim();
 
     await category.save();
+    invalidateProductCache();
     res.json({ category });
   } catch (err) {
     next(err);
@@ -373,6 +437,7 @@ export async function deleteCategory(req, res, next) {
     }
 
     await Category.findByIdAndDelete(id);
+    invalidateProductCache();
     res.status(204).send();
   } catch (err) {
     next(err);

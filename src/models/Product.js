@@ -53,5 +53,10 @@ const productSchema = new mongoose.Schema(
 
 
 productSchema.index({ name: 'text', description: 'text' });
+productSchema.index({ featuredRank: 1, featured: -1, createdAt: -1 });
+productSchema.index({ showOnHome: 1 });
+productSchema.index({ category: 1, createdAt: -1 });
+productSchema.index({ price: 1 });
+productSchema.index({ isAddon: 1 });
 
 export default mongoose.model('Product', productSchema);
